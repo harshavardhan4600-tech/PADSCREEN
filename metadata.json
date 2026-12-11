@@ -1,0 +1,6 @@
+{
+  "name": "PadCast Pro — Android Wireless Projector Mirroring Studio",
+  "description": "Complete native Android Kotlin + Jetpack Compose wireless screen and audio mirroring app for Redmi Pad Pro 5G (HyperOS / Android 14+) with embedded WebRTC local web receiver, interactive simulator, and downloadable Android Studio project.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
