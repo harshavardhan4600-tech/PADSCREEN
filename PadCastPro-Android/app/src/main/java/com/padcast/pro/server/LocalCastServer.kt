@@ -78,7 +78,9 @@ class LocalCastServer(
         val peerConnection: PeerConnection,
         var videoSender: RtpSender? = null,
         var lastBytesSent: Long = 0L,
-        var lastStatsTimestampMs: Long = 0L
+        var lastStatsTimestampMs: Long = 0L,
+        var hasRemoteDescription: Boolean = false,
+        val pendingRemoteIce: MutableList<IceCandidate> = mutableListOf()
     )
 
     private val clients = ConcurrentHashMap<String, ProjectorClient>()
@@ -87,15 +89,14 @@ class LocalCastServer(
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context)
                 .setEnableInternalTracer(false)
-                .setFieldTrials("WebRTC-H264HighProfile/Enabled/WebRTC-FlexFEC-03-Advertised/Enabled/")
                 .createInitializationOptions()
         )
 
-        // Hardware-accelerated H.264 / VP8 MediaCodec encoder factory
+        // Hardware-accelerated H.264 (Constrained Baseline) / VP8 MediaCodec encoder factory
         val encoderFactory = DefaultVideoEncoderFactory(
             eglBase.eglBaseContext,
             /* enableIntelVp8Encoder = */ true,
-            /* enableH264HighProfile = */ true
+            /* enableH264HighProfile = */ false
         )
         val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
 
@@ -227,10 +228,13 @@ class LocalCastServer(
         }
         client.peerConnection.createOffer(object : SdpObserverAdapter() {
             override fun onCreateSuccess(desc: SessionDescription) {
-                client.peerConnection.setLocalDescription(SdpObserverAdapter(), desc)
-                scope.launch {
-                    sendEnvelope(client.ws, SignalingEnvelope(type = "offer", sdp = desc.description))
-                }
+                client.peerConnection.setLocalDescription(object : SdpObserverAdapter() {
+                    override fun onSetSuccess() {
+                        scope.launch {
+                            sendEnvelope(client.ws, SignalingEnvelope(type = "offer", sdp = desc.description))
+                        }
+                    }
+                }, desc)
             }
         }, constraints)
     }
@@ -241,15 +245,31 @@ class LocalCastServer(
             "answer" -> {
                 val sdp = msg.sdp ?: return
                 client.peerConnection.setRemoteDescription(
-                    SdpObserverAdapter(),
+                    object : SdpObserverAdapter() {
+                        override fun onSetSuccess() {
+                            val toFlush: List<IceCandidate>
+                            synchronized(client.pendingRemoteIce) {
+                                client.hasRemoteDescription = true
+                                toFlush = client.pendingRemoteIce.toList()
+                                client.pendingRemoteIce.clear()
+                            }
+                            toFlush.forEach { client.peerConnection.addIceCandidate(it) }
+                            client.videoSender?.let { applyBitrateParameters(it, currentConfig) }
+                        }
+                    },
                     SessionDescription(SessionDescription.Type.ANSWER, sdp)
                 )
             }
             "ice" -> {
                 val cand = msg.candidate ?: return
-                client.peerConnection.addIceCandidate(
-                    IceCandidate(msg.sdpMid ?: "0", msg.sdpMLineIndex ?: 0, cand)
-                )
+                val ice = IceCandidate(msg.sdpMid ?: "0", msg.sdpMLineIndex ?: 0, cand)
+                synchronized(client.pendingRemoteIce) {
+                    if (!client.hasRemoteDescription) {
+                        client.pendingRemoteIce.add(ice)
+                        return
+                    }
+                }
+                client.peerConnection.addIceCandidate(ice)
             }
         }
     }
@@ -267,8 +287,9 @@ class LocalCastServer(
 
     private fun applyBitrateParameters(sender: RtpSender, config: StreamConfig) {
         val params = sender.parameters
+        if (params.encodings.isEmpty()) return
         val maxBps = (config.bitrateMbps * 1_000_000).toInt()
-        val minBps = (maxBps * 0.35f).toInt().coerceAtLeast(500_000)
+        val minBps = 300_000.coerceAtMost(maxBps)
         params.encodings.forEach { encoding ->
             encoding.maxBitrateBps = maxBps
             encoding.minBitrateBps = minBps
@@ -388,6 +409,7 @@ class LocalCastServer(
   html,body{width:100%;height:100%;background:#000;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;color:#fff}
   #stage{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;background:#000}
   video{width:100%;height:100%;object-fit:$initialObjectFit;background:#000}
+  #freezeCanvas{position:absolute;inset:0;width:100%;height:100%;object-fit:$initialObjectFit;display:none;z-index:10;background:#000}
   #laser{position:absolute;width:22px;height:22px;border-radius:50%;background:radial-gradient(circle,#fff 0%,#ff2a2a 38%,rgba(255,42,42,0) 72%);box-shadow:0 0 18px 6px rgba(255,30,30,.75);pointer-events:none;transform:translate(-50%,-50%);display:none;z-index:20}
   #hud{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:14px;padding:10px 18px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(10px);font-size:13px;transition:opacity .35s ease;z-index:30}
   #hud.hidden{opacity:0;pointer-events:none}
@@ -398,6 +420,7 @@ class LocalCastServer(
 <body>
 <div id="stage">
   <video id="remoteVideo" autoplay playsinline muted></video>
+  <canvas id="freezeCanvas"></canvas>
   <div id="laser"></div>
   <div id="freezeBanner">Screen Frozen on Tablet</div>
   <div id="hud">
@@ -409,6 +432,7 @@ class LocalCastServer(
 <script>
 (() => {
   const video = document.getElementById('remoteVideo');
+  const freezeCanvas = document.getElementById('freezeCanvas');
   const laser = document.getElementById('laser');
   const statusEl = document.getElementById('status');
   const freezeBanner = document.getElementById('freezeBanner');
@@ -416,7 +440,7 @@ class LocalCastServer(
   const audioBtn = document.getElementById('audioBtn');
   const fsBtn = document.getElementById('fsBtn');
 
-  let pc = null, ws = null, hudTimer = null;
+  let pc = null, ws = null, hudTimer = null, remoteStream = null;
 
   function showHudBriefly() {
     hud.classList.remove('hidden');
@@ -435,19 +459,60 @@ class LocalCastServer(
     else document.exitFullscreen?.();
   };
 
+  video.addEventListener('loadeddata', () => {
+    if (video.videoWidth > 0) {
+      statusEl.textContent = 'Live Mirroring · ' + video.videoWidth + '×' + video.videoHeight;
+      showHudBriefly();
+    }
+  });
+  video.addEventListener('resize', () => {
+    if (video.videoWidth > 0) {
+      statusEl.textContent = 'Live Mirroring · ' + video.videoWidth + '×' + video.videoHeight;
+    }
+  });
+
+  function updateFreezeOverlay(frozen) {
+    freezeBanner.style.display = frozen ? 'block' : 'none';
+    if (frozen && video.videoWidth > 0 && video.videoHeight > 0) {
+      freezeCanvas.width = video.videoWidth;
+      freezeCanvas.height = video.videoHeight;
+      const ctx = freezeCanvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, freezeCanvas.width, freezeCanvas.height);
+      freezeCanvas.style.display = 'block';
+    } else if (!frozen) {
+      freezeCanvas.style.display = 'none';
+    }
+  }
+
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(proto + '//' + location.host + '/ws');
+    let pendingIce = [];
 
     ws.onopen = () => {
       statusEl.textContent = 'Connected · Negotiating WebRTC';
+      remoteStream = new MediaStream();
       pc = new RTCPeerConnection({ iceServers: [] });
       pc.ontrack = (ev) => {
-        if (video.srcObject !== ev.streams[0]) {
-          video.srcObject = ev.streams[0];
-          video.play().catch(() => {});
-          statusEl.textContent = 'Live Mirroring · Local LAN WebRTC';
-          showHudBriefly();
+        const stream = ev.streams && ev.streams[0];
+        if (stream) {
+          if (video.srcObject !== stream) video.srcObject = stream;
+        } else {
+          remoteStream.addTrack(ev.track);
+          if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
+        }
+        video.play().catch(() => {});
+        if (video.videoWidth === 0) {
+          statusEl.textContent = 'WebRTC Track Ready · Waiting for video frames...';
+        }
+      };
+      pc.oniceconnectionstatechange = () => {
+        const st = pc.iceConnectionState;
+        if (st === 'failed' || st === 'disconnected') {
+          statusEl.textContent = 'ICE ' + st + ' · Check Wi-Fi / Firewall';
+          hud.classList.remove('hidden');
+        } else if ((st === 'connected' || st === 'completed') && video.videoWidth === 0) {
+          statusEl.textContent = 'ICE connected · Waiting for video frames...';
         }
       };
       pc.onicecandidate = (ev) => {
@@ -466,19 +531,29 @@ class LocalCastServer(
       const msg = JSON.parse(ev.data);
       if (msg.type === 'offer') {
         await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+        for (const cand of pendingIce) {
+          await pc.addIceCandidate(cand).catch(() => {});
+        }
+        pendingIce = [];
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         ws.send(JSON.stringify({ type: 'answer', sdp: answer.sdp }));
       } else if (msg.type === 'ice' && msg.candidate) {
-        await pc.addIceCandidate({
+        const cand = {
           candidate: msg.candidate,
           sdpMid: msg.sdpMid,
           sdpMLineIndex: msg.sdpMLineIndex
-        });
+        };
+        if (!pc || !pc.remoteDescription) {
+          pendingIce.push(cand);
+        } else {
+          await pc.addIceCandidate(cand).catch(() => {});
+        }
       } else if (msg.type === 'scaling' && msg.objectFit) {
         video.style.objectFit = msg.objectFit;
+        freezeCanvas.style.objectFit = msg.objectFit;
       } else if (msg.type === 'freeze') {
-        freezeBanner.style.display = msg.frozen ? 'block' : 'none';
+        updateFreezeOverlay(Boolean(msg.frozen));
       } else if (msg.type === 'laser') {
         if (msg.visible) {
           laser.style.display = 'block';
@@ -493,6 +568,7 @@ class LocalCastServer(
     ws.onclose = () => {
       statusEl.textContent = 'Reconnecting to tablet...';
       hud.classList.remove('hidden');
+      updateFreezeOverlay(false);
       pc?.close();
       setTimeout(connect, 1800);
     };

@@ -39,7 +39,6 @@ import com.padcast.pro.overlay.FloatingControlOverlay
 import com.padcast.pro.server.LocalCastServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,7 +48,6 @@ import kotlinx.coroutines.launch
 import org.webrtc.CapturerObserver
 import org.webrtc.EglBase
 import org.webrtc.SurfaceTextureHelper
-import org.webrtc.VideoFrame
 import org.webrtc.VideoSource
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
@@ -101,11 +99,8 @@ class ScreenCaptureService : LifecycleService() {
     private var previousMusicVolume: Int = -1
     private var wasMutedByService: Boolean = false
 
-    // Freeze-frame hold state: retains last VideoFrame while tablet views private notes
+    // Freeze-frame hold flag: suppresses live frame emission while receiver holds frozen canvas frame
     private val isFrozenFlag = AtomicBoolean(false)
-    private var frozenFrameLock = Any()
-    private var lastFrozenFrame: VideoFrame? = null
-    private var freezeKeepaliveJob: Job? = null
 
     // Hardware locks to survive long HyperOS presentations
     private var wakeLock: PowerManager.WakeLock? = null
@@ -215,8 +210,11 @@ class ScreenCaptureService : LifecycleService() {
         localCastServer = server
         val source = server.createScreencastVideoSource()
         videoSource = source
+        source.adaptOutputFormat(outWidth, outHeight, config.frameRate.fps)
 
-        // 5. Create SurfaceTextureHelper -> VirtualDisplay pipeline with Freeze-Frame Interceptor
+        // 5. Create SurfaceTextureHelper -> VirtualDisplay pipeline
+        // IMPORTANT: Never retain() SurfaceTextureHelper's TextureBuffer across frames,
+        // otherwise isOesTextureInUse stays true and stalls all subsequent frames (black screen).
         val textureHelper = SurfaceTextureHelper.create("PadCastCaptureThread", egl.eglBaseContext)
         surfaceTextureHelper = textureHelper
         textureHelper.setTextureSize(outWidth, outHeight)
@@ -226,11 +224,6 @@ class ScreenCaptureService : LifecycleService() {
 
         textureHelper.startListening { frame ->
             if (!isFrozenFlag.get()) {
-                synchronized(frozenFrameLock) {
-                    lastFrozenFrame?.release()
-                    frame.retain()
-                    lastFrozenFrame = frame
-                }
                 capturerObserver.onFrameCaptured(frame)
             }
         }
@@ -414,22 +407,6 @@ class ScreenCaptureService : LifecycleService() {
         // Update persistent notification to indicate paused frame hold
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, buildCastNotification(isFrozen = nextFrozen))
-
-        freezeKeepaliveJob?.cancel()
-        if (nextFrozen) {
-            // Re-emit held VideoFrame at 5 FPS so newly connected browsers or WebRTC decoders stay crisp
-            freezeKeepaliveJob = lifecycleScope.launch(Dispatchers.Default) {
-                while (isActive && isFrozenFlag.get()) {
-                    synchronized(frozenFrameLock) {
-                        lastFrozenFrame?.let { held ->
-                            val refreshed = VideoFrame(held.buffer, held.rotation, System.nanoTime())
-                            videoSource?.capturerObserver?.onFrameCaptured(refreshed)
-                        }
-                    }
-                    delay(200L)
-                }
-            }
-        }
     }
 
     private fun toggleLaserPointer() {
@@ -450,6 +427,7 @@ class ScreenCaptureService : LifecycleService() {
         val (outW, outH) = computeScaledOutputBounds(
             srcW, srcH, config.resolution.targetWidth, config.resolution.targetHeight, config.scalingMode
         )
+        videoSource?.adaptOutputFormat(outW, outH, config.frameRate.fps)
         surfaceTextureHelper?.setTextureSize(outW, outH)
         virtualDisplay?.resize(outW, outH, dpi)
     }
@@ -497,7 +475,6 @@ class ScreenCaptureService : LifecycleService() {
     }
 
     private fun stopMirroringAndShutdown() {
-        freezeKeepaliveJob?.cancel()
         audioCaptureJob?.cancel()
 
         floatingOverlay?.dismiss()
@@ -511,11 +488,7 @@ class ScreenCaptureService : LifecycleService() {
         }
         audioRecord = null
 
-        synchronized(frozenFrameLock) {
-            lastFrozenFrame?.release()
-            lastFrozenFrame = null
-        }
-
+        videoSource?.capturerObserver?.onCapturerStopped()
         surfaceTextureHelper?.stopListening()
         virtualDisplay?.release()
         virtualDisplay = null
