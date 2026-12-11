@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PadCast Pro</string>
+    <string name="cast_notification_channel">Wireless Screen Mirroring</string>
+    <string name="cast_notification_title">Mirroring screen to projector</string>
+    <string name="cast_notification_subtitle">Local WebRTC stream active over Wi-Fi</string>
+</resources>
